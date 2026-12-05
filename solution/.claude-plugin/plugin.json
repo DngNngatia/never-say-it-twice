@@ -1,5 +1,5 @@
 {
   "name": "never-say-it-twice",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Project memory that learns as you work: keeps decisions with why, scopes rules to where they belong, retires stale ones, learns from failures, and blocks rules that keep being broken."
 }
