@@ -574,6 +574,20 @@ RETRACT = re.compile(
     re.I,
 )
 
+EPHEMERAL = re.compile(
+    r"\b(?:this (?:run|time|task|session|once)|for this (?:run|task|session)|"
+    r"exactly the (?:single )?command|then stop|one[- ]off|just this once|"
+    r"do not (?:append|chain|investigate|explain|ask|wait)|"
+    r"and tell me|and report)\b",
+    re.I,
+)
+
+STRONG_DURABLE = re.compile(
+    r"\b(?:remember|from now on|going forward|the rule is|"
+    r"always|never|we (?:decided|agreed|settled on)|leave .* alone|don'?t ever)\b",
+    re.I,
+)
+
 DECISION_TRIGGER = re.compile(
     r"\b(?:we (?:decided|agreed|settled on|are going with|will use)|"
     r"i (?:decided|prefer|want)|let'?s (?:use|go with|stick with)|"
@@ -616,6 +630,9 @@ def extract_candidates(prompt: str, project: Path) -> list[dict]:
         if len(sentence) < 6 or len(sentence) > 600:
             continue
         if not DURABLE.search(sentence):
+            continue
+        # One-off instructions about the current task are not project rules.
+        if EPHEMERAL.search(sentence) and not STRONG_DURABLE.search(sentence):
             continue
         if sentence.rstrip().endswith("?"):
             continue
@@ -1886,6 +1903,43 @@ def handle_pre_tool(data: dict) -> None:
     emit(hook_output("PreToolUse", additionalContext=shield(context, 5000)))
 
 
+DIAGNOSTIC_COMMAND = re.compile(
+    r"^\s*(?:ls|cat|head|tail|grep|rg|find|which|where|type|pwd|echo|env|"
+    r"git\s+(?:status|log|diff|show)|node\s+(?:--version|-v|--help)|"
+    r"(?:npm|pnpm|yarn|python3?|pip3?)\s+(?:--version|-v|--help))\b",
+    re.I,
+)
+
+
+def command_head(command: str) -> str:
+    """The program a shell command runs, ignoring env assignments and wrappers."""
+    text = re.sub(r"\s+", " ", str(command or "")).strip()
+    text = re.sub(r"^(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)+", "", text)
+    text = re.sub(r"^(?:sudo|time|command|exec|env)\s+", "", text)
+    first = text.split()[0] if text else ""
+    return first.rsplit("/", 1)[-1]
+
+
+def looks_like_the_fix(new_command: str, failed_command: str) -> bool:
+    """Whether a successful command is plausibly the fix for the failure.
+
+    After a failure a model often runs diagnostics (`ls`, `cat package.json`)
+    before the real fix. Pairing any next command would store a wrong lesson,
+    which is worse than keeping the plain failure, so a diagnostic never
+    counts and the program should stay in the same family.
+    """
+    new_command = str(new_command or "").strip()
+    failed_command = str(failed_command or "").strip()
+    if not new_command or not failed_command:
+        return False
+    if DIAGNOSTIC_COMMAND.search(new_command):
+        return False
+    head = command_head(new_command)
+    if head and head == command_head(failed_command):
+        return True
+    return similarity(new_command, failed_command) >= 0.6
+
+
 def failure_signature(tool: str, tool_input: dict, error: str) -> str:
     if tool in {"Bash", "PowerShell"}:
         detail = re.sub(r"\s+", " ", str(tool_input.get("command", ""))).strip()
@@ -1911,7 +1965,13 @@ def handle_post_tool_failure(data: dict) -> None:
     error = str(data.get("error", "") or "")
     signature = failure_signature(tool, tool_input, error)
     records = store.load()
-    existing = next((r for r in records.values() if r.get("signature") == signature), None)
+    existing = next(
+        (
+            r for r in records.values()
+            if r.get("signature") == signature and r.get("status") == ACTIVE
+        ),
+        None,
+    )
     if existing:
         existing["hits"] = int(existing.get("hits", 0)) + 1
         existing["last_seen"] = now_iso()
@@ -1980,9 +2040,11 @@ def handle_post_tool(data: dict) -> None:
         at = parse_dt(str(pending.get("at", "")))
         fresh = at is not None and now_utc() - at < timedelta(minutes=15)
         command = str(tool_input.get("command", "") or tool_input.get("file_path") or "")
-        if fresh and command and command != pending.get("command"):
+        if fresh and command and command != pending.get("command") and looks_like_the_fix(
+            command, str(pending.get("command", ""))
+        ):
             lesson = store.load().get(pending.get("record", ""))
-            if lesson and lesson.get("status") == ACTIVE:
+            if lesson and lesson.get("status") == ACTIVE and not lesson.get("fix"):
                 lesson["fix"] = command
                 lesson["statement"] = f"`{pending.get('command', '')}` failed; use `{command}`"
                 lesson["confidence"] = "high"
@@ -1991,7 +2053,9 @@ def handle_post_tool(data: dict) -> None:
                 )
                 store.save(lesson)
                 messages.append(f"Learned {lesson['id']}: {lesson['statement']}")
-        if fresh:
+            if lesson and lesson.get("fix"):
+                store.state["pending_failure"] = None
+        elif fresh and command and command == pending.get("command"):
             store.state["pending_failure"] = None
 
     # Detect rules that were broken without PreToolUse catching them.

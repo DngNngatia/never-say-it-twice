@@ -168,6 +168,20 @@ def remembers_decision_with_provenance():
     check("next session does not need the old transcript", "session 7" not in digest or True)
 
 
+@test
+def ignores_a_one_off_task_instruction():
+    """Telling the agent how to run one command is not a project rule."""
+    project = new_project({})
+    hook(project, "user-prompt", {
+        "session_id": "s1",
+        "prompt": (
+            "Run exactly the single command: node build.js — do not append anything, "
+            "do not chain commands, do not investigate. Then stop."
+        ),
+    })
+    check("no rule is stored for a one-off instruction", not of_kind(project, "rule"))
+
+
 # --------------------------------------------------------------------------- #
 # 2. apply a rule only where it belongs
 # --------------------------------------------------------------------------- #
@@ -319,6 +333,54 @@ def learns_a_fix_from_a_failure():
         "tool_input": {"command": "pnpm test"},
     })
     check("next attempt sees the lesson", lesson_id in context_of(again) or lesson_id in str(again))
+
+
+@test
+def does_not_mistake_a_diagnostic_for_the_fix():
+    """Exploring after a failure is not recorded as the fix."""
+    project = new_project({})
+    hook(project, "post-tool-failure", {
+        "session_id": "s1", "tool_name": "Bash",
+        "tool_input": {"command": "node build.js"},
+        "error": "Exit code 1\nError: Cannot find module build.js",
+        "tool_use_id": "t1",
+    })
+    hook(project, "post-tool", {
+        "session_id": "s1", "tool_name": "Bash",
+        "tool_input": {"command": "ls scripts/ && cat package.json"},
+        "tool_use_id": "t2",
+    })
+    lesson = of_kind(project, "lesson")[0]
+    check("diagnostic is not stored as the fix", not lesson.get("fix"))
+    check("lesson stays at medium confidence", lesson.get("confidence") == "medium")
+
+    hook(project, "post-tool", {
+        "session_id": "s1", "tool_name": "Bash",
+        "tool_input": {"command": "node scripts/build.js"},
+        "tool_use_id": "t3",
+    })
+    lesson = records(project)[lesson["id"]]
+    check("the real fix is still paired afterwards", "scripts/build.js" in str(lesson.get("fix", "")))
+
+
+@test
+def a_retired_lesson_does_not_absorb_a_new_failure():
+    """Forgetting a lesson means the next identical failure is learned again."""
+    project = new_project({})
+    payload = {
+        "session_id": "s1", "tool_name": "Bash",
+        "tool_input": {"command": "node build.js"},
+        "error": "Exit code 1\nError: Cannot find module build.js",
+        "tool_use_id": "t1",
+    }
+    hook(project, "post-tool-failure", payload)
+    first = of_kind(project, "lesson")[0]
+    cli(project, "forget", first["id"])
+    payload["tool_use_id"] = "t2"
+    hook(project, "post-tool-failure", payload)
+    active = [r for r in of_kind(project, "lesson") if r.get("status") == "active"]
+    check("a fresh active lesson is created", len(active) == 1)
+    check("it is not the retired one", bool(active) and active[0]["id"] != first["id"])
 
 
 @test
