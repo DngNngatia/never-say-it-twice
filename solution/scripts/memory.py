@@ -1082,7 +1082,11 @@ def instruction_like(text: str) -> bool:
         return False
     return bool(re.search(
         r"\b(?:never|don'?t|do not|must|always|avoid|only|required|forbidden|"
-        r"instead of|until|leave .* alone|no edits?|not allowed|use .+ not)\b",
+        r"instead of|until|leave .* alone|no edits?|not allowed|use .+ not|"
+        r"keep .+ (?:in sync|up to date|current|consistent|short)|"
+        r"write .+ (?:in|as|using)|"
+        r"prefer|ensure|make sure|put .+ (?:in|under|next to)|"
+        r"name .+ (?:after|with)|run .+ before)\b",
         text, re.I,
     ))
 
@@ -1791,6 +1795,9 @@ def retract_from_prompt(store: Store, prompt: str) -> list[str]:
 def handle_user_prompt(data: dict) -> None:
     prompt = str(data.get("prompt", "") or "")
     if not prompt.strip():
+        return
+    # Skip slash commands like /never-say-it-twice:remember, /never-say-it-twice:forget, etc.
+    if prompt.startswith("/"):
         return
     store = Store(project_from(data))
     store.ensure()

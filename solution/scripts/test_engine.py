@@ -653,6 +653,23 @@ def does_not_copy_an_instruction_line_into_the_managed_block():
 
 
 @test
+def cleans_duplicate_project_instructions():
+    """Directive lines such as 'Keep X in sync' are deduplicated too."""
+    project = new_project({
+        "messages/example.md": "# Example\n",
+        "CLAUDE.md": (
+            "# Docs\n\n"
+            "- Keep every endpoint example in `messages/` in sync with the API.\n"
+            "- Keep every endpoint example in `messages/` in sync with the API.\n"
+        ),
+    })
+    hook(project, "session-start", {"session_id": "s1", "source": "startup"})
+    text = (project / "CLAUDE.md").read_text(encoding="utf-8")
+    check("duplicate directive is removed", text.count("Keep every endpoint example") == 1)
+    check("the rule is still ingested", len(of_kind(project, "rule")) == 1)
+
+
+@test
 def flags_contradictory_instruction_lines():
     """Opposite rules in CLAUDE.md are not both enforced silently."""
     project = new_project({
